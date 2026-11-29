@@ -72,6 +72,7 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
     /// The standalone SSE stream continuation for server-initiated messages.
     /// Only one GET stream is allowed per session.
     private var standaloneSSEContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation?
+    private var hasOpenedStandaloneStream = false
 
     /// Internal identifier for the standalone GET stream in the event store.
     private let standaloneStreamID = "_GET_stream"
@@ -484,6 +485,14 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
 
         // Create standalone SSE stream
         let (sseStream, sseContinuation) = AsyncThrowingStream<Data, Swift.Error>.makeStream()
+        // This is the first opportunity to deliver messages queued for the
+        // standalone stream. Send them before advancing its priming cursor.
+        if !hasOpenedStandaloneStream {
+            for event in storedEvents[storedEventsHead...] where event.streamID == standaloneStreamID {
+                let id = "\(event.streamID)_\(event.counter)"
+                sseContinuation.yield(SSEEvent.message(data: event.message, id: id).formatted())
+            }
+        }
         register(sseContinuation, streamID: standaloneStreamID)
 
         // Extract protocol version for priming event
@@ -538,6 +547,7 @@ public actor StatefulHTTPServerTransport: Transport, HTTPContextProviding {
         streamGenerations[streamID] = generation
         let replaced: AsyncThrowingStream<Data, Swift.Error>.Continuation?
         if streamID == standaloneStreamID {
+            hasOpenedStandaloneStream = true
             replaced = standaloneSSEContinuation
             standaloneSSEContinuation = continuation
         } else {

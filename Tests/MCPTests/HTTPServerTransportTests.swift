@@ -703,6 +703,33 @@ struct StatefulHTTPServerTransportTests {
         await transport.disconnect()
     }
 
+    @Test("First GET delivers server messages issued before it opened")
+    func firstGETDeliversEarlyMessages() async throws {
+        let transport = makeStatefulTransport()
+        let sessionID = try await initializeSession(transport: transport)
+        try await transport.send(makeNotificationBody(method: "notifications/early"))
+        try await transport.send(makeRequestBody(id: "server-early", method: "elicitation/create"))
+
+        let response = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let stream, _) = response else {
+            Issue.record("Expected standalone stream")
+            await transport.disconnect()
+            return
+        }
+
+        // Close after buffering so a missing message fails the test instead of hanging.
+        await transport.disconnect()
+        var chunks: [String] = []
+        for try await chunk in stream {
+            chunks.append(String(decoding: chunk, as: UTF8.self))
+        }
+        #expect(chunks.count == 3)
+        #expect(chunks.first?.contains("early") == true)
+        #expect(chunks.first?.contains("server-early") == false)
+        #expect(chunks.dropFirst().first?.contains("server-early") == true)
+        #expect(chunks.last?.contains("server-early") == false)
+    }
+
     @Test("Second GET returns 409 Conflict")
     func testSecondGetReturns409() async throws {
         let transport = makeStatefulTransport()
