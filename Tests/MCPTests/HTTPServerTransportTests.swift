@@ -1973,6 +1973,83 @@ struct StatefulHTTPServerTransportTests {
         await transport.disconnect()
     }
 
+    @Test("The first GET delivers messages sent before it, then the priming event")
+    func testFirstGetDeliversEarlyMessages() async throws {
+        let transport = makeStatefulTransport()
+        let sessionID = try await initializeSession(transport: transport)
+        try await transport.send(makeNotificationBody(method: "notifications/early"))
+        try await transport.send(makeRequestBody(id: "server-early", method: "elicitation/create"))
+
+        let response = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let stream) = response.body else {
+            Issue.record("Expected .stream response for GET")
+            return
+        }
+        // Disconnect first, so a missing message fails the test instead of hanging it.
+        await transport.disconnect()
+        var chunks: [String] = []
+        for try await chunk in stream { chunks.append(String(decoding: chunk, as: UTF8.self)) }
+
+        #expect(chunks.count == 3)
+        guard chunks.count == 3 else { return }
+        #expect(chunks[0].contains("early") && !chunks[0].contains("server-early"))
+        #expect(chunks[1].contains("server-early"))
+        #expect(!chunks[2].contains("event: message"))
+        let ids = chunks.compactMap { primingEventID(Data($0.utf8)) }
+        let counters = ids.compactMap { $0.split(separator: "_").last.flatMap { Int($0) } }
+        #expect(counters.count == 3 && counters == counters.sorted())
+    }
+
+    @Test("Resuming from the first GET's priming event doesn't repeat earlier messages")
+    func testResumeAfterFirstGetSkipsEarlyMessages() async throws {
+        let transport = makeStatefulTransport()
+        let sessionID = try await initializeSession(transport: transport)
+        try await transport.send(makeNotificationBody(method: "notifications/early"))
+
+        let first = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let stream) = first.body else {
+            Issue.record("Expected .stream response for GET")
+            return
+        }
+        let collector = ChunkCollector()
+        let reader = Task { for try await chunk in stream { await collector.append(chunk) } }
+        #expect(await eventually { await collector.getChunks().count == 2 })
+        reader.cancel()
+        let primingID = try #require(await collector.getChunks().last.flatMap(primingEventID))
+
+        try await transport.send(makeNotificationBody(method: "notifications/late"))
+        let resumed = await transport.handleRequest(makeGETRequest(sessionID: sessionID, lastEventID: primingID))
+        #expect(resumed.statusCode == 200)
+        await transport.disconnect()
+        let text = try #require(await readToEnd(resumed))
+        #expect(text.contains("late"))
+        #expect(!text.contains("early"))
+    }
+
+    @Test("A later GET without Last-Event-ID delivers no stored messages")
+    func testReopenedGetDeliversNoStoredMessages() async throws {
+        let transport = makeStatefulTransport()
+        let sessionID = try await initializeSession(transport: transport)
+
+        let first = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let stream) = first.body else {
+            Issue.record("Expected .stream response for GET")
+            return
+        }
+        let primed = ChunkCollector()
+        let reader = Task { for try await chunk in stream { await primed.append(chunk) } }
+        #expect(await eventually { await !primed.getChunks().isEmpty })
+        reader.cancel()
+        #expect(await eventually { await transport.streamDisconnectedCallCount > 0 })
+
+        try await transport.send(makeNotificationBody(method: "notifications/while-away"))
+        let reopened = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        #expect(reopened.statusCode == 200)
+        await transport.disconnect()
+        let text = try #require(await readToEnd(reopened))
+        #expect(!text.contains("while-away"))
+    }
+
     @Test("notifications/cancelled closes the request's stream and releases it")
     func testCancelledRequestIsReleased() async throws {
         let transport = makeStatefulTransport()

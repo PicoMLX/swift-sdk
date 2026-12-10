@@ -453,6 +453,9 @@ Behavior that can break working code ([docs/migration.md](docs/migration.md#beha
   401, 403, 405, 421 or 503 take precedence over the transport's 405.
   The stateful transport omits the session ID from validator responses, echoes it in
   transport-owned errors only when the request carried the exact ID, and no longer logs raw IDs.
+- The first GET of a stateful session delivers the messages the server sent before it, ahead of
+  the priming event. They were stored but never sent: the first GET has no `Last-Event-ID`, and
+  a resumption from the priming event starts after them.
 - A refused `initialize` on the stateful transport closes the dropped session's streams and
   forgets its stored events, so a session created next on the transport receives none of them.
 - Prompt message content blocks keep `annotations` and `meta`, and `resourceLink` blocks keep
