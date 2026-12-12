@@ -266,6 +266,13 @@ headers and authentication data there. The stateless transport also implements
 | Stateless request | 400, -32022, `data.supported` = handshake revisions | served |
 | Error status | 200 (except validation) | 404 for -32601; 400 for -32600, -32602, -32020, -32021, -32022 |
 
+The first stateful standalone GET snapshots the retained messages for that stream and
+uses the existing replay pump to deliver them before the new priming cursor, preserving
+event IDs and keeping live buffering bounded independently of the backlog. A private flag
+tracks whether the session has opened its standalone stream, including through resumption;
+a refused initialize clears it with the rest of the session state. Later cursorless GETs
+do not replay previously delivered messages.
+
 Route requests with `HTTPRequest.statelessProtocolVersion`: a non-`nil` value is a
 `MCP-Protocol-Version` header that names a revision outside `Version.handshake`. The -32022 answer
 of the stateful transport lets a `.automatic` client fall back to `initialize`.

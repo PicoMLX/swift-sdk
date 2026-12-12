@@ -144,6 +144,7 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
     /// The standalone SSE stream continuation for server-initiated messages.
     /// Only one GET stream is allowed per session.
     private var standaloneSSEContinuation: AsyncThrowingStream<Data, Swift.Error>.Continuation?
+    private var hasOpenedStandaloneStream = false
 
     /// A stream of the session: the standalone GET stream, or the stream of
     /// one request. No request ID names the standalone stream.
@@ -885,9 +886,25 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
             )
         }
 
-        // Create bounded standalone SSE stream
-        let (sseStream, sseContinuation) = Self.makeSSEStream()
-        register(sseContinuation, for: .standalone)
+        // The first GET is the first opportunity to deliver these messages.
+        // Snapshot before priming advances the cursor, then drain lazily so a
+        // large retained backlog does not consume the bounded live buffer.
+        var reversedEvents: [(eventID: String, message: Data)] = []
+        if !hasOpenedStandaloneStream {
+            for case let event? in storedEvents[storedEventsHead...].reversed() where event.stream == .standalone {
+                reversedEvents.append((eventID: event.eventID, message: event.message))
+            }
+        }
+        let (liveStream, sseContinuation) = Self.makeSSEStream()
+        let generation = register(sseContinuation, for: .standalone)
+        let sseStream = reversedEvents.isEmpty ? liveStream : Self.makeReplayStream(
+            replayingReversed: reversedEvents,
+            then: liveStream,
+            onCancel: { [weak self] in
+                sseContinuation.finish()
+                Task { await self?.streamDisconnected(.standalone, generation: generation) }
+            }
+        )
 
         // Extract protocol version for priming event
         let protocolVersion = request.value(forHeader: HTTPHeaderName.protocolVersion) ?? defaultVersion
@@ -945,6 +962,7 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
         let replaced: AsyncThrowingStream<Data, Swift.Error>.Continuation?
         switch stream {
         case .standalone:
+            hasOpenedStandaloneStream = true
             replaced = standaloneSSEContinuation
             standaloneSSEContinuation = continuation
         case .request(let requestID):
@@ -1511,6 +1529,7 @@ public actor StatefulHTTPServerTransport: HTTPServerTransport {
         streamGenerations.removeAll()
         standaloneSSEContinuation?.finish()
         standaloneSSEContinuation = nil
+        hasOpenedStandaloneStream = false
         storedEvents.removeAll()
         storedEventsHead = 0
         storedBytes = 0

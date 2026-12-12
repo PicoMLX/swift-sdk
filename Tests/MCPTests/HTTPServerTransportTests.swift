@@ -641,6 +641,156 @@ struct StatefulHTTPServerTransportTests {
         await transport.disconnect()
     }
 
+    @Test("First GET delivers queued notifications and requests before its priming cursor")
+    func testFirstGETDeliversEarlyMessages() async throws {
+        let transport = StatefulHTTPServerTransport(validators: [], keepAliveInterval: nil)
+        let sessionID = try await initializeSession(transport: transport)
+        try await transport.send(makeNotificationBody(method: "notifications/early"))
+        try await transport.send(makeRequestBody(id: "server-early", method: "elicitation/create"))
+        let earlyEventIDs = Array(await transport.storedEventIDs.suffix(2))
+
+        let response = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let stream) = response.body else {
+            Issue.record("Expected standalone stream")
+            await transport.disconnect()
+            return
+        }
+        // Closing first makes missing delivery fail rather than wait forever.
+        await transport.disconnect()
+        var chunks: [Data] = []
+        for try await chunk in stream { chunks.append(chunk) }
+        try #require(chunks.count == 3)
+        #expect(String(decoding: chunks[0], as: UTF8.self).contains("notifications"))
+        #expect(String(decoding: chunks[1], as: UTF8.self).contains("server-early"))
+        #expect(chunks.prefix(2).compactMap(primingEventID) == earlyEventIDs)
+        #expect(!String(decoding: chunks[2], as: UTF8.self).contains("early"))
+    }
+
+    @Test("Resuming during first GET replay delivers the remaining early message once")
+    func testFirstGETResumesEarlyMessagesWithoutDuplicates() async throws {
+        let transport = StatefulHTTPServerTransport(validators: [], keepAliveInterval: nil)
+        let sessionID = try await initializeSession(transport: transport)
+        try await transport.send(makeNotificationBody(method: "notifications/early"))
+        try await transport.send(makeRequestBody(id: "server-early", method: "elicitation/create"))
+
+        let initial = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let initialStream) = initial.body else {
+            Issue.record("Expected initial standalone stream")
+            await transport.disconnect()
+            return
+        }
+        var iterator = initialStream.makeAsyncIterator()
+        let first = try #require(try await iterator.next())
+        #expect(String(decoding: first, as: UTF8.self).contains("notifications"))
+        let cursor = try #require(primingEventID(first))
+
+        let resumed = await transport.handleRequest(makeGETRequest(sessionID: sessionID, lastEventID: cursor))
+        guard case .stream(let resumedStream) = resumed.body else {
+            Issue.record("Expected resumed standalone stream")
+            await transport.disconnect()
+            return
+        }
+        await transport.disconnect()
+        var chunks: [String] = []
+        for try await chunk in resumedStream { chunks.append(String(decoding: chunk, as: UTF8.self)) }
+        try #require(chunks.count == 2)
+        #expect(chunks[0].contains("server-early"))
+        #expect(!chunks[1].contains("server-early"))
+        #expect(!chunks.joined().contains("notifications"))
+    }
+
+    @Test("Reopening GET without a cursor does not replay the first connection's messages")
+    func testFirstGETReopeningWithoutCursorDoesNotReplay() async throws {
+        let transport = StatefulHTTPServerTransport(validators: [], keepAliveInterval: nil)
+        let sessionID = try await initializeSession(transport: transport)
+        try await transport.send(makeNotificationBody(method: "notifications/early"))
+        do {
+            let initial = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+            guard case .stream(let stream) = initial.body else {
+                Issue.record("Expected initial standalone stream")
+                await transport.disconnect()
+                return
+            }
+            var iterator = stream.makeAsyncIterator()
+            let first = try #require(try await iterator.next())
+            #expect(String(decoding: first, as: UTF8.self).contains("notifications"))
+        }
+        try #require(await eventually { await transport.streamDisconnectedCallCount > 0 })
+
+        let reopened = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let stream) = reopened.body else {
+            Issue.record("Expected reopened standalone stream")
+            await transport.disconnect()
+            return
+        }
+        await transport.disconnect()
+        var chunks: [String] = []
+        for try await chunk in stream { chunks.append(String(decoding: chunk, as: UTF8.self)) }
+        #expect(chunks.count == 1)
+        #expect(!chunks.joined().contains("notifications"))
+    }
+
+    @Test("First GET after a refused initialization replays only the new session's messages")
+    func testFirstGETAfterRefusedInitializationReplaysNewSessionOnly() async throws {
+        let transport = StatefulHTTPServerTransport(validators: [], keepAliveInterval: nil)
+        try await transport.connect()
+        let refused = await transport.handleRequest(makeStatefulPOSTRequest(body: makeInitializeBody()))
+        let oldSessionID = try #require(refused.headers[HTTPHeaderName.sessionID])
+        let oldGET = await transport.handleRequest(makeGETRequest(sessionID: oldSessionID))
+        #expect(oldGET.statusCode == 200)
+        try await transport.send(makeNotificationBody(method: "notifications/old-session"))
+        try await transport.send(Data(
+            #"{"jsonrpc":"2.0","id":"1","error":{"code":-32603,"message":"Refused"}}"#.utf8))
+
+        let accepted = await transport.handleRequest(
+            makeStatefulPOSTRequest(body: makeInitializeBody(id: "2")))
+        let sessionID = try #require(accepted.headers[HTTPHeaderName.sessionID])
+        #expect(sessionID != oldSessionID)
+        try await transport.send(Data(
+            #"{"jsonrpc":"2.0","id":"2","result":{"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"test","version":"1"}}}"#.utf8))
+        try await transport.send(makeNotificationBody(method: "notifications/new-session"))
+
+        let response = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let stream) = response.body else {
+            Issue.record("Expected new session's standalone stream")
+            await transport.disconnect()
+            return
+        }
+        await transport.disconnect()
+        var chunks: [String] = []
+        for try await chunk in stream { chunks.append(String(decoding: chunk, as: UTF8.self)) }
+        try #require(chunks.count == 2)
+        #expect(chunks[0].contains("new-session"))
+        #expect(!chunks.joined().contains("old-session"))
+    }
+
+    @Test("First GET replays only early messages retained by the bounded event store")
+    func testFirstGETReplaysRetainedEarlyMessages() async throws {
+        let transport = StatefulHTTPServerTransport(
+            validators: [], keepAliveInterval: nil, eventStoreCapacity: 2)
+        let sessionID = try await initializeSession(transport: transport)
+        for method in ["notifications/evicted", "notifications/retained-one", "notifications/retained-two"] {
+            try await transport.send(makeNotificationBody(method: method))
+        }
+        let retainedIDs = await transport.storedEventIDs
+        #expect(retainedIDs.count == 2)
+
+        let response = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let stream) = response.body else {
+            Issue.record("Expected standalone stream")
+            await transport.disconnect()
+            return
+        }
+        await transport.disconnect()
+        var chunks: [Data] = []
+        for try await chunk in stream { chunks.append(chunk) }
+        try #require(chunks.count == 3)
+        #expect(chunks.prefix(2).compactMap(primingEventID) == retainedIDs)
+        #expect(String(decoding: chunks[0], as: UTF8.self).contains("retained-one"))
+        #expect(String(decoding: chunks[1], as: UTF8.self).contains("retained-two"))
+        #expect(!chunks.contains { String(decoding: $0, as: UTF8.self).contains("evicted") })
+    }
+
     @Test("Server-initiated message routed to GET stream")
     func testServerMessageRoutedToGetStream() async throws {
         let transport = makeStatefulTransport()
@@ -3792,6 +3942,59 @@ struct StatefulHTTPServerTransportBackpressureTests {
     private func extractEventID(from chunk: String) throws -> String {
         let idLine = try #require(chunk.split(separator: "\n").first { $0.hasPrefix("id: ") })
         return String(idLine.dropFirst("id: ".count))
+    }
+
+    @Test("First GET drains a large early backlog while keeping live buffering bounded")
+    func testFirstGETLargeReplayKeepsLiveBufferBounded() async throws {
+        let limit = StatefulHTTPServerTransport.maximumBufferedSSEEvents
+        let earlyCount = limit + 10
+        let liveCount = limit + 20
+        let transport = StatefulHTTPServerTransport(
+            validators: [], keepAliveInterval: nil,
+            eventStoreCapacity: earlyCount + liveCount + 10)
+        let sessionID = try await initializeSession(transport: transport)
+        for seq in 0..<earlyCount {
+            try await transport.send(makeNotification(seq: seq, label: "early"))
+        }
+
+        let response = await transport.handleRequest(makeGETRequest(sessionID: sessionID))
+        guard case .stream(let stream) = response.body else {
+            Issue.record("Expected standalone stream")
+            await transport.disconnect()
+            return
+        }
+        // Pause consumption while new live traffic exceeds the fixed buffer.
+        for seq in 0..<liveCount {
+            try await transport.send(makeNotification(seq: seq, label: "live"))
+        }
+        var chunks: [String] = []
+        for try await chunk in stream { chunks.append(String(decoding: chunk, as: UTF8.self)) }
+        try #require(chunks.count == earlyCount + limit)
+        for seq in 0..<earlyCount {
+            #expect(chunks[seq].contains(#""early-\#(seq)""#))
+        }
+        #expect(!chunks[earlyCount].contains("early-") && !chunks[earlyCount].contains("live-"))
+        let deliveredLiveCount = limit - 1 // The priming cursor occupies one live slot.
+        for seq in 0..<deliveredLiveCount {
+            #expect(chunks[earlyCount + 1 + seq].contains(#""live-\#(seq)""#))
+        }
+
+        let cursor = try extractEventID(from: try #require(chunks.last))
+        let resumed = await transport.handleRequest(makeGETRequest(sessionID: sessionID, lastEventID: cursor))
+        guard case .stream(let resumedStream) = resumed.body else {
+            Issue.record("Expected resumed standalone stream")
+            await transport.disconnect()
+            return
+        }
+        await transport.disconnect()
+        var remaining: [String] = []
+        for try await chunk in resumedStream { remaining.append(String(decoding: chunk, as: UTF8.self)) }
+        let remainingCount = liveCount - deliveredLiveCount
+        try #require(remaining.count == remainingCount + 1)
+        for offset in 0..<remainingCount {
+            #expect(remaining[offset].contains(#""live-\#(deliveredLiveCount + offset)""#))
+        }
+        #expect(!remaining[remainingCount].contains("live-") && !remaining.joined().contains("early-"))
     }
 
     @Test("Standalone GET SSE stream bounds buffer to maximumBufferedSSEEvents, finishes cleanly, and resumes gap-free")
